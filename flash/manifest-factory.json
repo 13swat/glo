@@ -1,0 +1,11 @@
+{
+  "name": "Waveshare factory demo (board test)",
+  "version": "2025-11-20",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [{ "path": "fw/waveshare-factory.bin", "offset": 0 }]
+    }
+  ]
+}
