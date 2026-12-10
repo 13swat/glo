@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Install Glo</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700&family=DM+Sans:wght@400;500;700&display=swap">
+<script type="module" src="https://unpkg.com/esp-web-tools@10.1.0/dist/web/install-button.js?module"></script>
+<style>
+:root{--bg:#0C0918;--ink:#F6F1EA;--soft:#C3BBDF;--pink:#FF8FD0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.55 'DM Sans',system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:48px 16px 64px}
+.eyebrow{color:var(--pink);font-weight:700;letter-spacing:3px;text-transform:uppercase;font-size:13px;margin:0}
+h1{font:700 40px/1.1 'Sora',sans-serif;letter-spacing:-1px;margin:10px 0 12px}
+p,li{color:var(--soft)}
+img{width:100%;height:auto;border-radius:16px;margin:24px 0}
+ol{padding-left:22px}
+li{margin:8px 0}
+b{color:var(--ink)}
+esp-web-install-button{display:block;margin:28px 0}
+.btn{display:inline-block;background:var(--pink);color:#1B1030;font-weight:700;border:0;border-radius:999px;padding:14px 28px;font-size:17px;cursor:pointer}
+.note{font-size:15px;border-left:3px solid var(--pink);padding:4px 0 4px 14px}
+</style>
+</head>
+<body>
+<main>
+<p class="eyebrow">Glo · prototype v0.1</p>
+<h1>Put Glo on your board</h1>
+<p>For the Waveshare ESP32-S3 1.28" round touch board. Use <b>Chrome or Edge on a laptop</b>. Safari and phones can't do this.</p>
+<ol>
+<li>Plug the board into your laptop with a USB-C <b>data</b> cable.</li>
+<li>Click <b>Install Glo</b>, pick the port that appears (often "USB JTAG/serial debug unit"), then <b>Install</b>. Say yes to erasing the device.</li>
+<li>Wait about a minute. Glo appears on the screen.</li>
+</ol>
+<esp-web-install-button manifest="manifest.json">
+<button slot="activate" class="btn">Install Glo</button>
+<span slot="unsupported"><p class="note">This browser can't talk to USB devices. Open this page in Chrome or Edge on a laptop.</p></span>
+<span slot="not-allowed"><p class="note">This page needs to be opened over https.</p></span>
+</esp-web-install-button>
+<p class="note">No port shows up, or it fails to connect? Unplug the board, hold the <b>BOOT</b> button, plug it back in, release, then try again.</p>
+<img src="preview.png" alt="Four Glo screens: calm, poked, hype and resting">
+<p><b>Try it:</b> tap the screen to poke Glo. Shake it for a hype reaction. Leave it alone for 45 seconds and it curls up to rest, then tap to wake it. The pink ring shows the mood: brighter means more excited.</p>
+</main>
+</body>
+</html>
