@@ -1,6 +1,6 @@
 {
   "name": "Glo",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "new_install_prompt_erase": true,
   "builds": [
     {

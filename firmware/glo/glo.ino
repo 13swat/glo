@@ -1,4 +1,4 @@
-// Glo v0.1.2 - first prototype firmware
+// Glo v0.1.3 - first prototype firmware
 // Board: Waveshare ESP32-S3-Touch-LCD-1.28 (GC9A01 round LCD, CST816S touch, QMI8658 IMU)
 //
 // Behaviour
@@ -13,6 +13,7 @@
 #include <Wire.h>
 #include "glo_images.h"
 #include "gc9a01_init.h"
+#include "QMI8658.h"  // Waveshare's own motion-sensor driver
 
 // ---------- pins (from Waveshare's own example code) ----------
 static const int PIN_LCD_DC = 8, PIN_LCD_CS = 9, PIN_LCD_CLK = 10, PIN_LCD_MOSI = 11,
@@ -115,7 +116,7 @@ static void drawRing(uint16_t *buf, float level) {
 
 static void drawGlo(uint16_t *buf, const GloImg &img, int cx, int cy, float scale) {
   int w = img.w * scale, h = img.h * scale;
-  int x0 = cx - w / 2, y0 = cy - h / 2;
+  int x0 = cx - (int)(img.ax * scale), y0 = cy - h / 2;  // centre on the body, not the tail
   for (int y = 0; y < h; y++) {
     int py = y0 + y; if (py < 0 || py >= 240) continue;
     int sy = y * img.h / h;
@@ -149,25 +150,25 @@ static void touchBegin() {
   attachInterrupt(PIN_TP_INT, onTouch, FALLING);
 }
 
-// ---------- motion (QMI8658) ----------
-static uint8_t imuAddr = 0;
+// ---------- motion (QMI8658, Waveshare driver) ----------
+static bool imuOk = false;
+static float grav[3] = {0, 0, 9.807f};
 static void imuBegin() {
-  for (uint8_t a : {0x6B, 0x6A}) {
-    uint8_t id = 0;
-    if (i2cRead(a, 0x00, &id, 1) && id == 0x05) { imuAddr = a; break; }
-  }
-  if (!imuAddr) { Serial.println("IMU not found"); return; }
-  i2cWrite(imuAddr, 0x02, 0x60);  // CTRL1: address auto-increment
-  i2cWrite(imuAddr, 0x03, 0x25);  // CTRL2: accel +/-8g, 250 Hz
-  i2cWrite(imuAddr, 0x08, 0x01);  // CTRL7: accel on
-  Serial.printf("IMU at 0x%02X\n", imuAddr);
+  imuOk = QMI8658_init() != 0;
+  Serial.printf("IMU %s\n", imuOk ? "ok" : "NOT FOUND");
 }
-static float accelG() {  // magnitude in g, -1 if unavailable
-  if (!imuAddr) return -1;
-  uint8_t b[6];
-  if (!i2cRead(imuAddr, 0x35, b, 6)) return -1;
-  float x = (int16_t)(b[1] << 8 | b[0]) / 4096.f, y = (int16_t)(b[3] << 8 | b[2]) / 4096.f, z = (int16_t)(b[5] << 8 | b[4]) / 4096.f;
-  return sqrtf(x * x + y * y + z * z);
+// Returns how hard the board is being moved, in g, with gravity removed.
+static float motionG() {
+  if (!imuOk) return 0;
+  float a[3];
+  QMI8658_read_acc_xyz(a);
+  float d2 = 0;
+  for (int i = 0; i < 3; i++) {
+    grav[i] += 0.08f * (a[i] - grav[i]);  // slow low-pass = gravity estimate
+    float d = a[i] - grav[i];
+    d2 += d * d;
+  }
+  return sqrtf(d2) / 9.807f;
 }
 
 // ---------- mood state ----------
@@ -203,7 +204,7 @@ void setup() {
   digitalWrite(PIN_LCD_BL, HIGH);
   Serial.begin(115200);
   delay(300);
-  Serial.println("Glo v0.1.2 booting");
+  Serial.println("Glo v0.1.3 booting");
   lcdInit();
   backlight(255);
   fillColor(rgb(255, 143, 208));  // pink splash: proves the screen works
@@ -231,13 +232,19 @@ void loop() {
     uint8_t d[6];
     if (i2cRead(0x15, 0x01, d, 6) && (d[1] > 0 || d[0] != 0)) tapped = true;
   }
-  static uint32_t lastImu = 0;
-  if (now - lastImu > 15) {
+  static uint32_t lastImu = 0, firstJolt = 0;
+  static int jolts = 0;
+  if (now - lastImu > 10) {
     lastImu = now;
-    float g = accelG();
-    if (g > 0 && fabsf(g - 1.f) > 0.9f) shook = true;
+    float m = motionG();
+    static bool high = false;
+    if (m > 0.55f && !high) {  // count separate jolts: a shake is 2+ within 700 ms
+      high = true;
+      if (now - firstJolt > 700) { firstJolt = now; jolts = 0; }
+      if (++jolts >= 2) { shook = true; jolts = 0; }
+      Serial.printf("jolt %.2fg\n", m);
+    } else if (m < 0.3f) high = false;
   }
-
   if (tapped || shook) lastActivity = now;
   uint32_t inMood = now - moodSince;
   switch (mood) {
@@ -294,5 +301,7 @@ void loop() {
   }
   drawRing(buf, ring);
   drawGlo(buf, *img, 120, cy, scale);
+  if (!imuOk)  // small red dot at the bottom = motion sensor not found
+    for (int y = 222; y < 228; y++) for (int x = 117; x < 123; x++) buf[y * 240 + x] = sw(rgb(255, 40, 40));
   lcdPush(buf);
 }
