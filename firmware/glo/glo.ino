@@ -1,4 +1,4 @@
-// Glo v0.1.1 - first prototype firmware
+// Glo v0.1.2 - first prototype firmware
 // Board: Waveshare ESP32-S3-Touch-LCD-1.28 (GC9A01 round LCD, CST816S touch, QMI8658 IMU)
 //
 // Behaviour
@@ -9,42 +9,54 @@
 //   tap or shake while resting  : wakes up
 // The pink ring around the screen carries the mood: brighter = more excited.
 
-#define LGFX_USE_V1
-#include <LovyanGFX.hpp>
+#include <SPI.h>
 #include <Wire.h>
 #include "glo_images.h"
+#include "gc9a01_init.h"
 
 // ---------- pins (from Waveshare's own example code) ----------
 static const int PIN_LCD_DC = 8, PIN_LCD_CS = 9, PIN_LCD_CLK = 10, PIN_LCD_MOSI = 11,
                  PIN_LCD_MISO = 12, PIN_LCD_RST = 14, PIN_LCD_BL = 2;
 static const int PIN_SDA = 6, PIN_SCL = 7, PIN_TP_INT = 5, PIN_TP_RST = 13;
 
-class LGFX : public lgfx::LGFX_Device {
-  lgfx::Panel_GC9A01 panel;
-  lgfx::Bus_SPI bus;
-  lgfx::Light_PWM light;
-public:
-  LGFX() {
-    { auto c = bus.config();
-      c.spi_host = SPI2_HOST; c.spi_mode = 0;
-      c.freq_write = 80000000; c.freq_read = 20000000;
-      c.pin_sclk = PIN_LCD_CLK; c.pin_mosi = PIN_LCD_MOSI; c.pin_miso = PIN_LCD_MISO; c.pin_dc = PIN_LCD_DC;
-      c.dma_channel = SPI_DMA_CH_AUTO;
-      bus.config(c); panel.setBus(&bus); }
-    { auto c = panel.config();
-      c.pin_cs = PIN_LCD_CS; c.pin_rst = PIN_LCD_RST; c.pin_busy = -1;
-      c.panel_width = 240; c.panel_height = 240;
-      c.invert = true; c.rgb_order = false; c.bus_shared = false;
-      panel.config(c); }
-    { auto c = light.config();
-      c.pin_bl = PIN_LCD_BL; c.invert = false; c.freq = 44100; c.pwm_channel = 7;
-      light.config(c); panel.setLight(&light); }
-    setPanel(&panel);
-  }
-};
+// ---------- display: plain SPI driver, same init as Waveshare's demo ----------
+static SPIClass lcdSpi(FSPI);
+static void lcdCmd(uint8_t c) { digitalWrite(PIN_LCD_DC, LOW); lcdSpi.write(c); }
+static void lcdData(const uint8_t *d, size_t n) { digitalWrite(PIN_LCD_DC, HIGH); lcdSpi.writeBytes(d, n); }
+static void lcdData8(uint8_t v) { lcdData(&v, 1); }
 
-static LGFX lcd;
-static LGFX_Sprite frame(&lcd);
+static void lcdInit() {
+  pinMode(PIN_LCD_DC, OUTPUT); pinMode(PIN_LCD_CS, OUTPUT); pinMode(PIN_LCD_RST, OUTPUT);
+  digitalWrite(PIN_LCD_CS, HIGH);
+  lcdSpi.begin(PIN_LCD_CLK, PIN_LCD_MISO, PIN_LCD_MOSI, -1);
+  lcdSpi.beginTransaction(SPISettings(80000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_LCD_RST, HIGH); delay(100);
+  digitalWrite(PIN_LCD_RST, LOW); delay(100);
+  digitalWrite(PIN_LCD_RST, HIGH);
+  digitalWrite(PIN_LCD_CS, LOW);  // the panel is the only device on this bus
+  delay(100);
+  lcdCmd(0x36); lcdData8(0xC8);  // scan direction, as Waveshare sets it
+  for (const auto &c : GC9A01_INIT) {
+    lcdCmd(c.cmd);
+    if (c.len) lcdData(c.data, c.len);
+    if (c.delayMs) delay(c.delayMs);
+  }
+}
+
+// Sends a full 240x240 frame. Pixels are RGB565 stored high byte first.
+static void lcdPush(const uint16_t *px) {
+  const uint8_t ca[4] = {0, 0, 0, 239};
+  lcdCmd(0x2A); lcdData(ca, 4);
+  lcdCmd(0x2B); lcdData(ca, 4);
+  lcdCmd(0x2C);
+  const uint8_t *p = (const uint8_t *)px;
+  digitalWrite(PIN_LCD_DC, HIGH);
+  for (size_t off = 0; off < 240 * 240 * 2; off += 4096) lcdSpi.writeBytes(p + off, 4096 < 240 * 240 * 2 - off ? 4096 : 240 * 240 * 2 - off);
+}
+
+static void backlight(uint8_t v) { analogWrite(PIN_LCD_BL, v); }
+
+static uint16_t *frameBuf = nullptr;
 static uint16_t *bgBuf = nullptr;   // pre-rendered warp-zone background (byte-swapped RGB565)
 
 static inline uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) { return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3); }
@@ -167,20 +179,23 @@ static const uint32_t REST_AFTER_MS = 45000;
 static void setMood(int mi) {
   Mood m = (Mood)mi;
   mood = m; moodSince = millis();
-  lcd.setBrightness(m == REST ? 70 : 255);
+  backlight(m == REST ? 70 : 255);
   Serial.printf("mood -> %d\n", m);
 }
 
+static void fillColor(uint16_t c) {
+  static uint16_t line[240];
+  for (auto &p : line) p = (c >> 8) | (c << 8);
+  const uint8_t ca[4] = {0, 0, 0, 239};
+  lcdCmd(0x2A); lcdData(ca, 4); lcdCmd(0x2B); lcdData(ca, 4); lcdCmd(0x2C);
+  digitalWrite(PIN_LCD_DC, HIGH);
+  for (int y = 0; y < 240; y++) lcdSpi.writeBytes((uint8_t *)line, sizeof(line));
+}
+
+// Error: screen turns solid red and the backlight blinks.
 static void fatal(const char *msg) {
-  Serial.printf("GLO ERROR: %s\n", msg);
-  lcd.fillScreen(TFT_BLACK);
-  lcd.setTextColor(TFT_WHITE);
-  lcd.setTextDatum(middle_center);
-  lcd.setTextSize(2);
-  lcd.drawString("Glo error", 120, 100);
-  lcd.setTextSize(1);
-  lcd.drawString(msg, 120, 135);
-  while (true) delay(1000);
+  fillColor(rgb(200, 30, 40));
+  while (true) { Serial.printf("GLO ERROR: %s\n", msg); backlight(255); delay(500); backlight(40); delay(500); }
 }
 
 void setup() {
@@ -188,25 +203,20 @@ void setup() {
   digitalWrite(PIN_LCD_BL, HIGH);
   Serial.begin(115200);
   delay(300);
-  Serial.println("Glo v0.1.1 booting");
-  lcd.init();
-  lcd.setBrightness(255);
-  // splash: proves the screen works before anything else runs
-  lcd.fillScreen(0xFC7A);
-  lcd.setTextColor(TFT_WHITE);
-  lcd.setTextDatum(middle_center);
-  lcd.setTextSize(4);
-  lcd.drawString("Glo", 120, 120);
+  Serial.println("Glo v0.1.2 booting");
+  lcdInit();
+  backlight(255);
+  fillColor(rgb(255, 143, 208));  // pink splash: proves the screen works
   Serial.printf("PSRAM found: %d, free PSRAM: %u, free heap: %u\n", psramFound(), ESP.getFreePsram(), ESP.getFreeHeap());
-  delay(700);
+  delay(600);
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
   touchBegin();
   imuBegin();
   buildBackground();
   if (!bgBuf) fatal("not enough memory (background)");
-  frame.setPsram(psramFound());
-  frame.setColorDepth(16);
-  if (!frame.createSprite(240, 240)) fatal("not enough memory (frame)");
+  frameBuf = psramFound() ? (uint16_t *)ps_malloc(240 * 240 * 2) : nullptr;
+  if (!frameBuf) frameBuf = (uint16_t *)malloc(240 * 240 * 2);
+  if (!frameBuf) fatal("not enough memory (frame)");
   Serial.println("Glo ready");
   lastActivity = millis();
   setMood(CALM);
@@ -251,7 +261,7 @@ void loop() {
   }
 
   // ---- render ----
-  uint16_t *buf = (uint16_t *)frame.getBuffer();
+  uint16_t *buf = frameBuf;
   memcpy(buf, bgBuf, 240 * 240 * 2);
   drawStars(buf, now);
 
@@ -284,5 +294,5 @@ void loop() {
   }
   drawRing(buf, ring);
   drawGlo(buf, *img, 120, cy, scale);
-  frame.pushSprite(0, 0);
+  lcdPush(buf);
 }
