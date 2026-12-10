@@ -1,4 +1,4 @@
-// Glo v0.1.3 - first prototype firmware
+// Glo v0.1.4 - first prototype firmware
 // Board: Waveshare ESP32-S3-Touch-LCD-1.28 (GC9A01 round LCD, CST816S touch, QMI8658 IMU)
 //
 // Behaviour
@@ -100,18 +100,30 @@ static void drawStars(uint16_t *buf, uint32_t ms) {
 }
 
 // Pink ring at the screen edge. level 0..1 = mood brightness.
-static void drawRing(uint16_t *buf, float level) {
-  const uint16_t pink = rgb(255, 143, 208);
+// The ring shape is worked out once at start-up; each frame only blends it.
+static uint32_t *ringIdx = nullptr;
+static uint8_t *ringK = nullptr;
+static int ringN = 0;
+static void buildRing() {
+  int cap = 240 * 240 / 4;
+  ringIdx = (uint32_t *)malloc(cap * 4); ringK = (uint8_t *)malloc(cap);
   for (int y = 0; y < 240; y++)
     for (int x = 0; x < 240; x++) {
       float dx = x - 119.5f, dy = y - 119.5f, d = sqrtf(dx * dx + dy * dy);
       if (d < 104 || d > 121) continue;
       float k = 1 - fabsf(d - 116) / (d < 116 ? 12.f : 5.f);
-      if (k <= 0) continue;
-      uint8_t a = 255 * k * k * level;
-      int i = y * 240 + x;
-      buf[i] = sw(blend(pink, sw(buf[i]), a));
+      if (k <= 0 || ringN >= cap) continue;
+      ringIdx[ringN] = y * 240 + x; ringK[ringN] = 255 * k * k; ringN++;
     }
+}
+static void drawRing(uint16_t *buf, float level) {
+  const uint16_t pink = rgb(255, 143, 208);
+  int lv = level * 256;
+  for (int n = 0; n < ringN; n++) {
+    uint8_t a = (ringK[n] * lv) >> 8;
+    uint32_t i = ringIdx[n];
+    buf[i] = sw(blend(pink, sw(buf[i]), a));
+  }
 }
 
 static void drawGlo(uint16_t *buf, const GloImg &img, int cx, int cy, float scale) {
@@ -131,6 +143,7 @@ static void drawGlo(uint16_t *buf, const GloImg &img, int cx, int cy, float scal
 }
 
 // ---------- touch (CST816S) ----------
+static SemaphoreHandle_t i2cLock = nullptr;  // touch and motion share one I2C bus across two tasks
 static volatile bool touchFlag = false;
 static void IRAM_ATTR onTouch() { touchFlag = true; }
 static bool i2cRead(uint8_t addr, uint8_t reg, uint8_t *d, uint8_t n) {
@@ -151,24 +164,50 @@ static void touchBegin() {
 }
 
 // ---------- motion (QMI8658, Waveshare driver) ----------
+// Runs on its own task at 100 Hz so drawing never makes it miss a jolt.
 static bool imuOk = false;
-static float grav[3] = {0, 0, 9.807f};
+static volatile bool shakeFlag = false;
+static volatile float lastPeak = 0;
+
+static void motionTask(void *) {
+  float grav[3] = {0, 0, 9.807f};
+  float a[3];
+  QMI8658_read_acc_xyz(a);
+  for (int i = 0; i < 3; i++) grav[i] = a[i];
+  uint32_t hits[8] = {0};
+  int hi = 0;
+  uint32_t cooldownUntil = 0;
+  for (;;) {
+    xSemaphoreTake(i2cLock, portMAX_DELAY);
+    QMI8658_read_acc_xyz(a);
+    xSemaphoreGive(i2cLock);
+    float d2 = 0;
+    for (int i = 0; i < 3; i++) {
+      grav[i] += 0.04f * (a[i] - grav[i]);  // slow low-pass = gravity
+      float d = a[i] - grav[i];
+      d2 += d * d;
+    }
+    float m = sqrtf(d2) / 9.807f;  // movement in g, gravity removed
+    uint32_t now = millis();
+    if (m > 0.45f) {
+      hits[hi] = now; hi = (hi + 1) % 8;
+      int recent = 0;
+      for (uint32_t t : hits) if (t && now - t < 500) recent++;
+      // a shake: one strong jolt, or 3+ medium ones within half a second
+      if (now > cooldownUntil && (m > 1.1f || recent >= 3)) {
+        shakeFlag = true; lastPeak = m;
+        cooldownUntil = now + 400;
+        memset(hits, 0, sizeof(hits));
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
 static void imuBegin() {
   imuOk = QMI8658_init() != 0;
   Serial.printf("IMU %s\n", imuOk ? "ok" : "NOT FOUND");
-}
-// Returns how hard the board is being moved, in g, with gravity removed.
-static float motionG() {
-  if (!imuOk) return 0;
-  float a[3];
-  QMI8658_read_acc_xyz(a);
-  float d2 = 0;
-  for (int i = 0; i < 3; i++) {
-    grav[i] += 0.08f * (a[i] - grav[i]);  // slow low-pass = gravity estimate
-    float d = a[i] - grav[i];
-    d2 += d * d;
-  }
-  return sqrtf(d2) / 9.807f;
+  if (imuOk) xTaskCreatePinnedToCore(motionTask, "motion", 4096, nullptr, 2, nullptr, 0);
 }
 
 // ---------- mood state ----------
@@ -204,16 +243,18 @@ void setup() {
   digitalWrite(PIN_LCD_BL, HIGH);
   Serial.begin(115200);
   delay(300);
-  Serial.println("Glo v0.1.3 booting");
+  Serial.println("Glo v0.1.4 booting");
   lcdInit();
   backlight(255);
   fillColor(rgb(255, 143, 208));  // pink splash: proves the screen works
   Serial.printf("PSRAM found: %d, free PSRAM: %u, free heap: %u\n", psramFound(), ESP.getFreePsram(), ESP.getFreeHeap());
   delay(600);
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
+  i2cLock = xSemaphoreCreateMutex();
   touchBegin();
   imuBegin();
   buildBackground();
+  buildRing();
   if (!bgBuf) fatal("not enough memory (background)");
   frameBuf = psramFound() ? (uint16_t *)ps_malloc(240 * 240 * 2) : nullptr;
   if (!frameBuf) frameBuf = (uint16_t *)malloc(240 * 240 * 2);
@@ -230,21 +271,12 @@ void loop() {
   if (touchFlag) {
     touchFlag = false;
     uint8_t d[6];
-    if (i2cRead(0x15, 0x01, d, 6) && (d[1] > 0 || d[0] != 0)) tapped = true;
+    xSemaphoreTake(i2cLock, portMAX_DELAY);
+    bool ok = i2cRead(0x15, 0x01, d, 6);
+    xSemaphoreGive(i2cLock);
+    if (ok && (d[1] > 0 || d[0] != 0)) tapped = true;
   }
-  static uint32_t lastImu = 0, firstJolt = 0;
-  static int jolts = 0;
-  if (now - lastImu > 10) {
-    lastImu = now;
-    float m = motionG();
-    static bool high = false;
-    if (m > 0.55f && !high) {  // count separate jolts: a shake is 2+ within 700 ms
-      high = true;
-      if (now - firstJolt > 700) { firstJolt = now; jolts = 0; }
-      if (++jolts >= 2) { shook = true; jolts = 0; }
-      Serial.printf("jolt %.2fg\n", m);
-    } else if (m < 0.3f) high = false;
-  }
+  if (shakeFlag) { shakeFlag = false; shook = true; Serial.printf("shake %.2fg\n", (float)lastPeak); }
   if (tapped || shook) lastActivity = now;
   uint32_t inMood = now - moodSince;
   switch (mood) {
