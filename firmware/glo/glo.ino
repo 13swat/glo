@@ -1,4 +1,4 @@
-// Glo v0.1 - first prototype firmware
+// Glo v0.1.1 - first prototype firmware
 // Board: Waveshare ESP32-S3-Touch-LCD-1.28 (GC9A01 round LCD, CST816S touch, QMI8658 IMU)
 //
 // Behaviour
@@ -62,7 +62,9 @@ struct Star { uint8_t x, y, base, phase; };
 static Star stars[70];
 
 static void buildBackground() {
-  bgBuf = (uint16_t *)ps_malloc(240 * 240 * 2);
+  bgBuf = psramFound() ? (uint16_t *)ps_malloc(240 * 240 * 2) : nullptr;
+  if (!bgBuf) bgBuf = (uint16_t *)malloc(240 * 240 * 2);
+  if (!bgBuf) return;
   for (int y = 0; y < 240; y++)
     for (int x = 0; x < 240; x++) {
       float dx = x - 120, dy = y - 110, d = sqrtf(dx * dx + dy * dy) / 125.f;
@@ -169,18 +171,43 @@ static void setMood(int mi) {
   Serial.printf("mood -> %d\n", m);
 }
 
+static void fatal(const char *msg) {
+  Serial.printf("GLO ERROR: %s\n", msg);
+  lcd.fillScreen(TFT_BLACK);
+  lcd.setTextColor(TFT_WHITE);
+  lcd.setTextDatum(middle_center);
+  lcd.setTextSize(2);
+  lcd.drawString("Glo error", 120, 100);
+  lcd.setTextSize(1);
+  lcd.drawString(msg, 120, 135);
+  while (true) delay(1000);
+}
+
 void setup() {
+  pinMode(PIN_LCD_BL, OUTPUT);
+  digitalWrite(PIN_LCD_BL, HIGH);
   Serial.begin(115200);
+  delay(300);
+  Serial.println("Glo v0.1.1 booting");
   lcd.init();
   lcd.setBrightness(255);
-  lcd.fillScreen(TFT_BLACK);
+  // splash: proves the screen works before anything else runs
+  lcd.fillScreen(0xFC7A);
+  lcd.setTextColor(TFT_WHITE);
+  lcd.setTextDatum(middle_center);
+  lcd.setTextSize(4);
+  lcd.drawString("Glo", 120, 120);
+  Serial.printf("PSRAM found: %d, free PSRAM: %u, free heap: %u\n", psramFound(), ESP.getFreePsram(), ESP.getFreeHeap());
+  delay(700);
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
   touchBegin();
   imuBegin();
   buildBackground();
-  frame.setPsram(true);
+  if (!bgBuf) fatal("not enough memory (background)");
+  frame.setPsram(psramFound());
   frame.setColorDepth(16);
-  frame.createSprite(240, 240);
+  if (!frame.createSprite(240, 240)) fatal("not enough memory (frame)");
+  Serial.println("Glo ready");
   lastActivity = millis();
   setMood(CALM);
 }
